@@ -650,6 +650,37 @@ class FlashAttentionImpl(AttentionImpl):
                 layer._v_scale,
             )
 
+            # === Quest metadata update (K min/max bounding boxes) ===
+            # Also skip during CUDA graph capture: scatter_reduce_ into the
+            # metadata tensor with dummy slot values would corrupt it.
+            quest_meta = getattr(self, '_quest_metadata_per_layer', None)
+            if (quest_meta is not None
+                    and self.layer_idx not in self._quest_skip_layers
+                    and not torch.cuda.is_current_stream_capturing()):
+                slot_mapping = attn_metadata.slot_mapping
+                meta = quest_meta[self.layer_idx]
+                # meta has shape (num_blocks+1, 2, num_kv_heads, head_size).
+                # Row num_blocks is a garbage overflow row. We route invalid
+                # slot_mapping entries (-1) there with torch.where to avoid
+                # dynamic-shape boolean indexing which breaks torch.compile.
+                overflow_row = meta.shape[0] - 1
+                safe_slots = slot_mapping.clamp(min=0)
+                block_indices = torch.where(
+                    slot_mapping >= 0,
+                    safe_slots // self.block_size,
+                    torch.full_like(slot_mapping, overflow_row),
+                )
+                actual_key = key[:slot_mapping.size(0)]
+                idx = block_indices[:, None, None].expand_as(actual_key)
+                meta[:, 0].scatter_reduce_(
+                    dim=0, index=idx, src=actual_key,
+                    reduce='amin', include_self=True,
+                )
+                meta[:, 1].scatter_reduce_(
+                    dim=0, index=idx, src=actual_key,
+                    reduce='amax', include_self=True,
+                )
+
         if self.kv_cache_dtype.startswith("fp8"):
             # queries are quantized in the attention layer
             dtype = FlashAttentionBackend.get_fp8_dtype_for_flashattn(
@@ -665,6 +696,78 @@ class FlashAttentionImpl(AttentionImpl):
             max_seqlen_k = attn_metadata.max_seq_len
             block_table = attn_metadata.block_table
             scheduler_metadata = attn_metadata.scheduler_metadata
+
+            # === Quest sparse block selection (union, top-p) ===
+            # Skip during CUDA graph capture: the selection causes a CPU-GPU
+            # sync which is forbidden inside torch.cuda.graph(). Quest runs
+            # correctly in PIECEWISE mode where attention is an eager splitting
+            # op and is never inside a capture stream.
+            quest_meta = getattr(self, '_quest_metadata_per_layer', None)
+            if (quest_meta is not None
+                    and getattr(self, '_quest_score_threshold', None) is not None):
+                # Invalidate the union selection cache whenever a prefill is in
+                # progress (max_seqlen_q > 1 means at least one new sequence is
+                # being prefilled).  New physical block IDs are assigned at
+                # prefill time, so a stale cache from a previous request would
+                # point to the wrong blocks.
+                if max_seqlen_q > 1:
+                    self._union_bt_cache = None
+                    self._union_step = 0
+
+            if (quest_meta is not None
+                    and self.layer_idx not in self._quest_skip_layers
+                    and getattr(self, '_quest_score_threshold', None) is not None
+                    and max_seqlen_q == 1  # decode only; skip prefill
+                    and max_seqlen_k >= self._quest_min_seq_length  # skip short seqs
+                    and not torch.cuda.is_current_stream_capturing()):  # skip CG capture
+                from vllm.v1.attention.backends.quest_utils import (
+                    quest_select_blocks_union,
+                )
+
+                # Reuse the previous block-table selection for up to
+                # (interval-1) consecutive decode steps, recomputing on every
+                # interval-th step.  Consecutive tokens attend to nearly
+                # identical blocks, so stale-by-N selections cause negligible
+                # quality loss while cutting scoring overhead.
+                interval = getattr(self, '_quest_selector_update_interval', 1)
+                union_step = getattr(self, '_union_step', 0)
+                cached_bt = getattr(self, '_union_bt_cache', None)
+
+                should_recompute = (
+                    cached_bt is None
+                    or block_table.size(0) != getattr(
+                        self, '_union_cached_num_seqs', -1)
+                    or union_step % interval == 0
+                )
+
+                if should_recompute:
+                    block_table, seqused_k, max_seqlen_k = \
+                        quest_select_blocks_union(
+                            query=query[:num_actual_tokens],
+                            metadata=quest_meta[self.layer_idx],
+                            block_table=block_table,
+                            seqused_k=seqused_k,
+                            score_threshold=self._quest_score_threshold,
+                            block_size=self.block_size,
+                            num_query_heads=self.num_heads,
+                            num_kv_heads=self.num_kv_heads,
+                            layer_idx=self.layer_idx,
+                        )
+                    self._union_bt_cache = block_table
+                    self._union_seqused_cache = seqused_k
+                    self._union_maxlen_cache = max_seqlen_k
+                    self._union_cached_num_seqs = block_table.size(0)
+                else:
+                    block_table = self._union_bt_cache
+                    seqused_k = self._union_seqused_cache
+                    max_seqlen_k = self._union_maxlen_cache
+
+                self._union_step = union_step + 1
+
+                # FA3 scheduler_metadata is layout-dependent; regenerate it
+                # after the block table changes.
+                if self.vllm_flash_attn_version >= 3:
+                    scheduler_metadata = None
 
             descale_shape = (cu_seqlens_q.shape[0] - 1, self.num_kv_heads)
 

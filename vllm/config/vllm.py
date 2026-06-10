@@ -38,6 +38,7 @@ from .lora import LoRAConfig
 from .model import ModelConfig
 from .observability import ObservabilityConfig
 from .parallel import ParallelConfig
+from .quest import QuestConfig
 from .scheduler import SchedulerConfig
 from .speculative import SpeculativeConfig
 from .structured_outputs import StructuredOutputsConfig
@@ -194,6 +195,11 @@ class VllmConfig:
     """Load configuration."""
     lora_config: LoRAConfig | None = None
     """LoRA configuration."""
+    quest_config: QuestConfig | None = None
+    """Quest sparse KV selection configuration. When set, decode-time attention
+    selects a per-head top-p union of the most relevant KV blocks (scored via
+    K min/max bounding boxes) instead of attending densely. None disables
+    Quest entirely."""
     speculative_config: SpeculativeConfig | None = None
     """Speculative decoding configuration."""
     structured_outputs_config: StructuredOutputsConfig = Field(
@@ -281,6 +287,10 @@ class VllmConfig:
             vllm_factors.append("None")
         if self.lora_config:
             vllm_factors.append(self.lora_config.compute_hash())
+        else:
+            vllm_factors.append("None")
+        if self.quest_config:
+            vllm_factors.append(self.quest_config.compute_hash())
         else:
             vllm_factors.append("None")
         if self.speculative_config:

@@ -5188,6 +5188,42 @@ class GPUModelRunner(
             logger.debug("%s reuses KV cache of %s", layer_name, target_layer_name)
             kv_caches[layer_name] = kv_caches[target_layer_name]
 
+        # === Quest metadata allocation ===
+        quest_cfg = self.vllm_config.quest_config
+        if quest_cfg is not None:
+            self.quest_metadata_per_layer = {}
+            for group in self._kv_cache_spec_attn_group_iterator():
+                kv_cache_spec = group.kv_cache_spec
+                if not isinstance(kv_cache_spec, AttentionSpec):
+                    continue
+                for layer_name in group.layer_names:
+                    if layer_name in self.runner_only_attn_layers:
+                        continue
+                    if layer_name in self.shared_kv_cache_layers:
+                        continue
+                    kv_cache = kv_caches[layer_name]
+                    # kv_cache shape: (2, num_blocks, block_size, num_kv_heads, head_size)
+                    # dim 0 is the k/v split; actual block count is dim 1.
+                    num_blocks = kv_cache.shape[1]
+                    num_kv_heads = kv_cache_spec.num_kv_heads
+                    head_size = kv_cache_spec.head_size
+                    # Always use model compute dtype (fp16/bf16), not the KV
+                    # cache storage dtype which may be fp8 and unsupported by
+                    # torch.finfo().
+                    meta_dtype = self.model_config.dtype
+                    # Allocate num_blocks + 1 rows. Row num_blocks is an
+                    # overflow/garbage row: invalid slot_mapping entries (-1)
+                    # are routed here via torch.where so we avoid dynamic-shape
+                    # boolean indexing which breaks torch.compile.
+                    meta = torch.empty(
+                        (num_blocks + 1, 2, num_kv_heads, head_size),
+                        dtype=meta_dtype, device=self.device,
+                    )
+                    meta[:, 0].fill_(torch.finfo(meta_dtype).max)  # min slot
+                    meta[:, 1].fill_(torch.finfo(meta_dtype).min)  # max slot
+                    self.quest_metadata_per_layer[layer_name] = meta
+            self._bind_quest_metadata_to_impls()
+
         num_attn_module = (
             2 if self.model_config.hf_config.model_type == "longcat_flash" else 1
         )
@@ -5198,6 +5234,102 @@ class GPUModelRunner(
             num_attn_module,
         )
         return kv_caches
+
+    def _bind_quest_metadata_to_impls(self) -> None:
+        """Bind Quest sparse-attention state to each FlashAttentionImpl instance.
+
+        Sets _quest_metadata_per_layer, _quest_skip_layers, _quest_score_threshold,
+        _quest_min_seq_length, layer_idx, and block_size on every
+        FlashAttentionImpl so that forward() can access them without extra args.
+        """
+        from vllm.model_executor.models.utils import extract_layer_index
+        from vllm.v1.attention.backends.flash_attn import FlashAttentionImpl
+        # Attention and get_layers_from_vllm_config are already imported at module top
+
+        quest_cfg = self.vllm_config.quest_config
+        assert quest_cfg is not None
+
+        # {layer_idx: metadata_tensor}
+        quest_meta_by_idx: dict[int, torch.Tensor] = {}
+        for layer_name, meta in self.quest_metadata_per_layer.items():
+            layer_idx = extract_layer_index(layer_name)
+            quest_meta_by_idx[layer_idx] = meta
+
+        # {layer_name: block_size}
+        layer_block_sizes: dict[str, int] = {}
+        for group in self._kv_cache_spec_attn_group_iterator():
+            kv_spec = group.kv_cache_spec
+            if isinstance(kv_spec, AttentionSpec):
+                for layer_name in group.layer_names:
+                    layer_block_sizes[layer_name] = kv_spec.block_size
+
+        skip_layers = frozenset(quest_cfg.skip_layers)
+
+        attn_layers = get_layers_from_vllm_config(self.vllm_config, Attention)
+        sample_impl: "FlashAttentionImpl | None" = None
+        for layer_name, attn_layer in attn_layers.items():
+            impl = attn_layer.impl
+            if not isinstance(impl, FlashAttentionImpl):
+                continue
+            layer_idx = extract_layer_index(layer_name)
+            impl._quest_metadata_per_layer = quest_meta_by_idx
+            impl._quest_skip_layers = skip_layers
+            impl._quest_score_threshold = quest_cfg.score_threshold
+            impl._quest_min_seq_length = quest_cfg.min_seq_length
+            impl._quest_selector_update_interval = quest_cfg.selector_update_interval
+            impl.layer_idx = layer_idx
+            impl.block_size = layer_block_sizes.get(
+                layer_name, self.cache_config.block_size
+            )
+            if sample_impl is None:
+                sample_impl = impl
+
+        # Warm up torch.compile for the union path so that compilation
+        # happens here at server startup, not during the first user request.
+        # Without this, the first decode step that exercises the union path
+        # incurs ~150ms of compile latency visible as a spike in benchmarks.
+        from vllm.v1.attention.backends.quest_utils import (
+            quest_select_blocks_union)
+        if sample_impl is not None:
+            # Infer shapes from the already-allocated metadata tensors.
+            # metadata shape: (num_blocks+1, 2, num_kv_heads, head_size)
+            first_meta = next(iter(quest_meta_by_idx.values()))
+            _, _, num_kv_heads_warmup, head_size_warmup = first_meta.shape
+            num_query_heads_warmup = sample_impl.num_heads
+            block_size_warmup = sample_impl.block_size
+            device_warmup = first_meta.device
+            dtype_warmup = first_meta.dtype
+            # M: max blocks per sequence — derived from max_model_len.
+            max_model_len = self.model_config.max_model_len
+            M_warmup = (max_model_len + block_size_warmup - 1) \
+                       // block_size_warmup
+            # seqused_k must exceed min_seq_length to pass the Quest gate.
+            warmup_seqlen = min(max(quest_cfg.min_seq_length * 2, 4096),
+                                max_model_len)
+            dummy_query = torch.zeros(
+                1, num_query_heads_warmup, head_size_warmup,
+                device=device_warmup, dtype=dtype_warmup)
+            dummy_bt = torch.zeros(
+                1, M_warmup,
+                device=device_warmup, dtype=torch.int32)
+            dummy_seqused = torch.full(
+                (1,), warmup_seqlen,
+                device=device_warmup, dtype=torch.int32)
+            import logging
+            logger = logging.getLogger(__name__)
+            logger.info("Quest union: warming up torch.compile "
+                        "(one-time ~5-30s at server startup)...")
+            quest_select_blocks_union(
+                query=dummy_query,
+                metadata=first_meta,
+                block_table=dummy_bt,
+                seqused_k=dummy_seqused,
+                score_threshold=quest_cfg.score_threshold,
+                block_size=block_size_warmup,
+                num_query_heads=num_query_heads_warmup,
+                num_kv_heads=num_kv_heads_warmup,
+            )
+            logger.info("Quest union: torch.compile warmup done.")
 
     def maybe_add_kv_sharing_layers_to_kv_cache_groups(
         self, kv_cache_config: KVCacheConfig
