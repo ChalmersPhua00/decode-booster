@@ -70,6 +70,19 @@ All options live in `QuestConfig` (`vllm/config/quest.py`), passed as `--quest-c
 
 ---
 
+## Getting Started
+
+```bash
+cd decode-booster
+python3 -m venv venv_decode-booster
+source venv_decode-booster/bin/activate
+pip install --upgrade pip setuptools wheel
+pip install torch==2.7.1 torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128
+pip install -e .
+```
+
+---
+
 ## Benchmark Reproduction
 
 ### `quest_benchmark.py` — Latency & Crossover Analysis
