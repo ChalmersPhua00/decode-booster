@@ -1,4 +1,4 @@
-# decodebooster
+# decode-booster
 A modification of vLLM v0.12.0 that leverages SOTA techniques exploiting KV-cache attention sparsity for faster decoding.
 
 **Relevance-driven sparse KV-cache attention on vLLM v0.12.0**
@@ -77,7 +77,31 @@ All options live in `QuestConfig` (`vllm/config/quest.py`), passed as `--quest-c
 Measures TTFT, decode latency (ms/tok), and throughput vs context length. The crossover point is the context length at which Quest decode latency drops below dense.
 
 ```bash
-...
+# Dense server sweep
+vllm serve <PATH TO MODEL> --port 8000 --max-model-len 131072
+
+python3 benchmarks/quest_benchmark.py sweep \
+    --url http://localhost:8000 \
+    --model <PATH TO MODEL> \
+    --label dense --out sweep_dense.json \
+    --lengths 4096 8192 16384 32768 65536 98304 106496 114688 122880 131072 \
+    --max-tokens 50 --runs 3
+
+# Modded server sweep
+vllm serve <PATH TO MODEL> --port 8000 \
+  --compilation-config '{"cudagraph_mode": 1}' \
+  --quest-config '{"score_threshold": 0.15, "skip_layers": [0,1], "min_seq_length": 2048, "selector_update_interval": 4}' \
+  --max-model-len 131072
+
+python3 benchmarks/quest_benchmark.py sweep \
+    --url http://localhost:8000 \
+    --model <PATH TO MODEL> \
+    --label mod --out sweep_mod.json \
+    --lengths 4096 8192 16384 32768 65536 98304 106496 114688 122880 131072 \
+    --max-tokens 50 --runs 3
+
+# Find crossover
+python3 benchmarks/quest_benchmark.py crossover --dense sweep_dense.json --quest sweep_mod.json
 ```
 
 ### `quest_niah_eval.py` — Needle-in-a-Haystack Quality
@@ -85,7 +109,25 @@ Measures TTFT, decode latency (ms/tok), and throughput vs context length. The cr
 Measures recall across 11 needle depths (0%–100% of context). Uses varied-sentence haystacks (not repeated filler) so each KV block has genuinely different bounding boxes. Needles are unique alphanumeric codes; matching is normalised (case/punctuation insensitive) to eliminate false negatives.
 
 ```bash
-...
+# Dense server
+vllm serve <PATH TO MODEL> --port 8000 --max-model-len 131072
+
+python3 benchmarks/quest_niah_eval.py collect --url http://localhost:8000 \
+    --model <PATH TO MODEL> \
+    --label dense --out niah_dense.json --context-length 110000 --depths 11
+
+# Modded server
+vllm serve <PATH TO MODEL> --port 8000 \
+  --compilation-config '{"cudagraph_mode": 1}' \
+  --quest-config '{"score_threshold": 0.15, "skip_layers": [0,1], "min_seq_length": 2048, "selector_update_interval": 4}' \
+  --max-model-len 131072
+
+python3 benchmarks/quest_niah_eval.py collect --url http://localhost:8000 \
+    --model <PATH TO MODEL> \
+    --label mod --out niah_mod.json --context-length 110000 --depths 11
+
+# Comparison
+python3 benchmarks/quest_niah_eval.py compare --files niah_dense.json niah_mod.json
 ```
 
 ---
