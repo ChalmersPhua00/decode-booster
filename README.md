@@ -76,6 +76,11 @@ All options live in `QuestConfig` (`vllm/config/quest.py`), passed as `--quest-c
 cd decode-booster
 python3 -m venv venv_decode-booster
 source venv_decode-booster/bin/activate
+```
+Prerequisites
+- CUDA 12.8
+- Python 3.12
+```bash
 pip install --upgrade pip setuptools wheel
 pip install torch==2.7.1 torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128
 pip install -e .
